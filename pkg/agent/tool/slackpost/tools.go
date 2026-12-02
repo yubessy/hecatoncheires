@@ -40,6 +40,20 @@ type Deps struct {
 	DefaultThreadTS string
 }
 
+// Message styles accepted by the style argument.
+const (
+	// styleNormal posts the text as a regular message.
+	styleNormal = "normal"
+	// styleContext posts the text as a single Slack context block, which
+	// renders in a smaller, muted font. Meant for brief notices.
+	styleContext = "context"
+)
+
+// contextTextMaxLen is Slack's limit on the text of one context block
+// element. Longer text is rejected rather than cut, so the agent can retry
+// with the normal style instead of posting a truncated notice.
+const contextTextMaxLen = 3000
+
 // New builds the writer-side Slack tools available to Jobs.
 func New(deps Deps) []gollem.Tool {
 	return []gollem.Tool{
@@ -56,7 +70,8 @@ func (t *postToCaseChannelTool) Spec() gollem.ToolSpec {
 		Name: "slack__post_to_case_channel",
 		Description: "Post a plain-text message to the Slack channel bound to the current case. " +
 			"The channel ID is fixed by the runtime and cannot be changed by the agent. " +
-			"To reply in an existing thread, pass thread_ts; omit it to post a top-level message.",
+			"To reply in an existing thread, pass thread_ts; omit it to post a top-level message. " +
+			"Set style to \"context\" to post a brief notice in small, muted text.",
 		Parameters: map[string]*gollem.Parameter{
 			"text": {
 				Type:        gollem.TypeString,
@@ -68,6 +83,14 @@ func (t *postToCaseChannelTool) Spec() gollem.ToolSpec {
 				Description: "Optional Slack thread parent timestamp. When set, the message is " +
 					"posted as a thread reply. When omitted, the message is posted at the " +
 					"channel root.",
+			},
+			"style": {
+				Type: gollem.TypeString,
+				Description: "Optional message style. \"normal\" (default) posts a regular message. " +
+					"\"context\" posts the text in small, muted font (a Slack context block); use it " +
+					"for short, low-importance notices such as status updates. Context text is " +
+					"limited to 3000 characters.",
+				Enum: []string{styleNormal, styleContext},
 			},
 		},
 	}
@@ -102,16 +125,18 @@ func (t *postToCaseChannelTool) Run(ctx context.Context, args map[string]any) (m
 		}
 	}
 
+	blocks, err := blocksForStyle(args, text)
+	if err != nil {
+		return nil, err
+	}
+
 	tool.Update(ctx, fmt.Sprintf("Posting to Slack channel %s...", t.deps.ChannelID))
 
-	var (
-		ts  string
-		err error
-	)
+	var ts string
 	if threadTS != "" {
-		ts, err = t.deps.Poster.PostThreadMessage(ctx, t.deps.ChannelID, threadTS, nil, text)
+		ts, err = t.deps.Poster.PostThreadMessage(ctx, t.deps.ChannelID, threadTS, blocks, text)
 	} else {
-		ts, err = t.deps.Poster.PostMessage(ctx, t.deps.ChannelID, nil, text)
+		ts, err = t.deps.Poster.PostMessage(ctx, t.deps.ChannelID, blocks, text)
 	}
 	if err != nil {
 		return nil, goerr.Wrap(err, "failed to post to Slack",
@@ -124,4 +149,41 @@ func (t *postToCaseChannelTool) Run(ctx context.Context, args map[string]any) (m
 		"thread_ts":  threadTS,
 		"message_ts": ts,
 	}, nil
+}
+
+// blocksForStyle returns the Block Kit blocks for the requested style. The
+// normal style returns nil, so the text is posted as a plain message. In
+// every style the text is also passed as the message's fallback text, which
+// notifications and screen readers use.
+func blocksForStyle(args map[string]any, text string) ([]slackgo.Block, error) {
+	style := styleNormal
+	if v, ok := args["style"]; ok && v != nil {
+		s, ok := v.(string)
+		if !ok {
+			return nil, goerr.New("style must be a string", goerr.V("type", fmt.Sprintf("%T", v)))
+		}
+		// An empty string means "not provided", like thread_ts.
+		if s != "" {
+			style = s
+		}
+	}
+
+	switch style {
+	case styleNormal:
+		return nil, nil
+	case styleContext:
+		if len([]rune(text)) > contextTextMaxLen {
+			return nil, goerr.New("text is too long for the context style; shorten it or use the normal style",
+				goerr.V("length", len([]rune(text))),
+				goerr.V("max", contextTextMaxLen))
+		}
+		return []slackgo.Block{
+			slackgo.NewContextBlock("",
+				slackgo.NewTextBlockObject(slackgo.MarkdownType, text, false, false)),
+		}, nil
+	default:
+		return nil, goerr.New("unknown style",
+			goerr.V("style", style),
+			goerr.V("allowed", []string{styleNormal, styleContext}))
+	}
 }

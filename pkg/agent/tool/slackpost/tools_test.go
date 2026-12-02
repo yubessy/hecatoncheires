@@ -2,6 +2,7 @@ package slackpost_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/m-mizutani/goerr/v2"
@@ -16,6 +17,7 @@ type postCall struct {
 	channelID string
 	threadTS  string
 	text      string
+	blocks    []slackgo.Block
 }
 
 type mockPoster struct {
@@ -25,7 +27,7 @@ type mockPoster struct {
 }
 
 func (m *mockPoster) PostMessage(ctx context.Context, channelID string, blocks []slackgo.Block, text string) (string, error) {
-	m.posts = append(m.posts, postCall{channelID: channelID, text: text})
+	m.posts = append(m.posts, postCall{channelID: channelID, text: text, blocks: blocks})
 	if m.err != nil {
 		return "", m.err
 	}
@@ -33,7 +35,7 @@ func (m *mockPoster) PostMessage(ctx context.Context, channelID string, blocks [
 }
 
 func (m *mockPoster) PostThreadMessage(ctx context.Context, channelID string, threadTS string, blocks []slackgo.Block, text string) (string, error) {
-	m.posts = append(m.posts, postCall{channelID: channelID, threadTS: threadTS, text: text})
+	m.posts = append(m.posts, postCall{channelID: channelID, threadTS: threadTS, text: text, blocks: blocks})
 	if m.err != nil {
 		return "", m.err
 	}
@@ -163,4 +165,95 @@ func TestPostToCaseChannel_PropagatesError(t *testing.T) {
 	tools := slackpost.New(slackpost.Deps{Poster: p, ChannelID: "C"})
 	_, err := tools[0].Run(context.Background(), map[string]any{"text": "x"})
 	gt.Error(t, err).Is(sentinel)
+}
+
+func TestPostToCaseChannel_DefaultStylePostsPlainText(t *testing.T) {
+	for _, args := range []map[string]any{
+		{"text": "hello"},
+		{"text": "hello", "style": "normal"},
+		{"text": "hello", "style": ""},
+		{"text": "hello", "style": nil},
+	} {
+		p := &mockPoster{resp: "1.1"}
+		tools := slackpost.New(slackpost.Deps{Poster: p, ChannelID: "C"})
+		_, err := tools[0].Run(context.Background(), args)
+		gt.NoError(t, err).Required()
+		gt.Array(t, p.posts).Length(1).Required()
+		gt.Value(t, len(p.posts[0].blocks)).Equal(0)
+		gt.String(t, p.posts[0].text).Equal("hello")
+	}
+}
+
+func TestPostToCaseChannel_ContextStylePostsAContextBlock(t *testing.T) {
+	p := &mockPoster{resp: "2.2"}
+	tools := slackpost.New(slackpost.Deps{Poster: p, ChannelID: "C", DefaultThreadTS: "100.200"})
+
+	out, err := tools[0].Run(context.Background(), map[string]any{
+		"text":  "Checked: no update",
+		"style": "context",
+	})
+	gt.NoError(t, err).Required()
+	gt.Array(t, p.posts).Length(1).Required()
+	post := p.posts[0]
+	gt.String(t, post.threadTS).Equal("100.200")
+	// The text stays as the fallback for notifications.
+	gt.String(t, post.text).Equal("Checked: no update")
+	gt.Array(t, post.blocks).Length(1).Required()
+	ctxBlock, ok := post.blocks[0].(*slackgo.ContextBlock)
+	gt.Bool(t, ok).True().Required()
+	gt.Array(t, ctxBlock.ContextElements.Elements).Length(1).Required()
+	elem, ok := ctxBlock.ContextElements.Elements[0].(*slackgo.TextBlockObject)
+	gt.Bool(t, ok).True().Required()
+	gt.String(t, elem.Type).Equal(slackgo.MarkdownType)
+	gt.String(t, elem.Text).Equal("Checked: no update")
+	gt.String(t, out["message_ts"].(string)).Equal("2.2")
+}
+
+func TestPostToCaseChannel_ContextStyleAtChannelRoot(t *testing.T) {
+	p := &mockPoster{resp: "3.3"}
+	tools := slackpost.New(slackpost.Deps{Poster: p, ChannelID: "C"})
+
+	_, err := tools[0].Run(context.Background(), map[string]any{"text": "note", "style": "context"})
+	gt.NoError(t, err).Required()
+	gt.Array(t, p.posts).Length(1).Required()
+	gt.String(t, p.posts[0].threadTS).Equal("")
+	gt.Array(t, p.posts[0].blocks).Length(1)
+}
+
+func TestPostToCaseChannel_ContextStyleRejectsOverlongText(t *testing.T) {
+	p := &mockPoster{}
+	tools := slackpost.New(slackpost.Deps{Poster: p, ChannelID: "C"})
+
+	_, err := tools[0].Run(context.Background(), map[string]any{
+		"text":  strings.Repeat("a", 3001),
+		"style": "context",
+	})
+	gt.Error(t, err)
+	gt.Array(t, p.posts).Length(0)
+
+	_, err = tools[0].Run(context.Background(), map[string]any{
+		"text":  strings.Repeat("a", 3000),
+		"style": "context",
+	})
+	gt.NoError(t, err)
+	gt.Array(t, p.posts).Length(1)
+}
+
+func TestPostToCaseChannel_RejectsUnknownStyle(t *testing.T) {
+	p := &mockPoster{}
+	tools := slackpost.New(slackpost.Deps{Poster: p, ChannelID: "C"})
+
+	_, err := tools[0].Run(context.Background(), map[string]any{"text": "x", "style": "header"})
+	gt.Error(t, err)
+	_, err = tools[0].Run(context.Background(), map[string]any{"text": "x", "style": 1})
+	gt.Error(t, err)
+	gt.Array(t, p.posts).Length(0)
+}
+
+func TestPostToCaseChannel_StyleParameterListsItsValues(t *testing.T) {
+	tools := slackpost.New(slackpost.Deps{Poster: &mockPoster{}, ChannelID: "C"})
+	style := tools[0].Spec().Parameters["style"]
+	gt.Value(t, style).NotNil().Required()
+	gt.Bool(t, style.Required).False()
+	gt.Array(t, style.Enum).Equal([]string{"normal", "context"})
 }
