@@ -94,7 +94,8 @@ func ErrorCode(err error) string {
 		errors.Is(err, usecase.ErrKnowledgeInput),
 		errors.Is(err, usecase.ErrUnknownTag),
 		errors.Is(err, usecase.ErrUnknownKnowledgeKind),
-		errors.Is(err, usecase.ErrCaseActionsDisabled):
+		errors.Is(err, usecase.ErrCaseActionsDisabled),
+		errors.Is(err, usecase.ErrCaseDueDateDisabled):
 		return ErrCodeBadUserInput
 	case errors.Is(err, usecase.ErrCaseNotFound),
 		errors.Is(err, usecase.ErrActionNotFound),
@@ -108,6 +109,9 @@ func ErrorCode(err error) string {
 		return ErrCodeForbidden
 	case errors.Is(err, usecase.ErrCaseAlreadyClosed),
 		errors.Is(err, usecase.ErrCaseAlreadyOpen),
+		errors.Is(err, usecase.ErrCaseArchived),
+		errors.Is(err, usecase.ErrActionArchived),
+		errors.Is(err, usecase.ErrMemoArchived),
 		errors.Is(err, usecase.ErrJobAlreadyRunning),
 		errors.Is(err, usecase.ErrTagInUse),
 		errors.Is(err, usecase.ErrDuplicateField):
